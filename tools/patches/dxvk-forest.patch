@@ -1,0 +1,760 @@
+From b423aadf77417df929b90cb2201bcfbf30dc9659 Mon Sep 17 00:00:00 2001
+From: dedsec-reth0 <249814269+dedsec-reth0@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 01:29:20 +0100
+Subject: [PATCH 1/9] DXVK_ASYNC=2: only world geometry is compiled in the
+ background; slow compiles are logged
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/dxvk/dxvk_graphics.cpp | 27 +++++++++++++++++++++++++--
+ src/util/util_env.cpp      |  4 ++--
+ 2 files changed, 27 insertions(+), 4 deletions(-)
+
+diff --git a/src/dxvk/dxvk_graphics.cpp b/src/dxvk/dxvk_graphics.cpp
+index 4357030..07a7825 100644
+--- a/src/dxvk/dxvk_graphics.cpp
++++ b/src/dxvk/dxvk_graphics.cpp
+@@ -998,6 +998,15 @@ namespace dxvk {
+   }
+ 
+ 
++  static void logSlowCompile(const char* how, dxvk::high_resolution_clock::time_point t0) {
++    static std::atomic<int> left = { 300 };
++    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(dxvk::high_resolution_clock::now() - t0).count();
++
++    if (ms >= 15 && left.fetch_sub(1) > 0)
++      Logger::info(str::format("pipeline: ", ms, " ms, ", how));
++  }
++
++
+   std::pair<VkPipeline, DxvkGraphicsPipelineType> DxvkGraphicsPipeline::getPipelineHandle(
+     const DxvkGraphicsPipelineStateInfo& state) {
+     DxvkGraphicsPipelineInstance* instance = this->findInstance(state);
+@@ -1025,7 +1034,16 @@ namespace dxvk {
+           return v && v[0] == '1';
+         }();
+ 
+-        if (async && !canCreateBasePipeline) {
++        // The Forest: DXVK_ASYNC=2 leaves out only things tested against the depth of the scene (ground, trees, shadows).
++        // A full-screen pass is waited for: without it the whole picture would flash or an effect's texture stay wrong.
++        static const bool onlySolid = [] {
++          const char* v = std::getenv("DXVK_ASYNC");
++          return v && v[0] == '2';
++        }();
++        const bool solid = onlySolid && state.rt.getDepthStencilFormat() != VK_FORMAT_UNDEFINED && state.ds.enableDepthTest()
++          && (state.ds.depthCompareOp() == VK_COMPARE_OP_LESS || state.ds.depthCompareOp() == VK_COMPARE_OP_LESS_OR_EQUAL || state.ds.depthCompareOp() == VK_COMPARE_OP_EQUAL);
++
++        if ((async || solid) && !canCreateBasePipeline) {
+           instance = &(*m_pipelines.emplace(state, VK_NULL_HANDLE, VK_NULL_HANDLE));
+           m_stats->numGraphicsPipelines += 1;
+           lock.unlock();
+@@ -1094,8 +1112,10 @@ namespace dxvk {
+      || instance->isCompiling.exchange(VK_TRUE, std::memory_order_acquire))
+       return;
+ 
++    auto t0 = dxvk::high_resolution_clock::now();
+     VkPipeline pipeline = this->getOptimizedPipeline(state);
+     instance->fastHandle.store(pipeline, std::memory_order_release);
++    logSlowCompile("in the background", t0);
+ 
+     // Log pipeline state on error
+     if (!pipeline)
+@@ -1152,8 +1172,11 @@ namespace dxvk {
+       baseHandle = this->getBasePipeline(state);
+ 
+     // Fast-linking may fail in some situations
+-    if (!baseHandle)
++    if (!baseHandle) {
++      auto t0 = dxvk::high_resolution_clock::now();
+       fastHandle = this->getOptimizedPipeline(state);
++      logSlowCompile("the frame waited", t0);
++    }
+ 
+     // Log pipeline state if requested, or on failure
+     if (!fastHandle && !baseHandle)
+diff --git a/src/util/util_env.cpp b/src/util/util_env.cpp
+index 831917a..e7e333f 100644
+--- a/src/util/util_env.cpp
++++ b/src/util/util_env.cpp
+@@ -144,10 +144,10 @@ namespace dxvk::env {
+     #ifdef __APPLE__
+     ::pthread_setname_np(posixName.data());  // Darwin: names the calling thread only
+     // Apple: a phone has two performance cores. The threads that carry the frame (command stream, submission,
+-    // presentation) run as user-interactive, background pipeline/shader compiles as utility so they keep to the
++    // presentation) run as user-interactive, background pipeline/shader compiles lower so they keep more to the
+     // efficiency cores instead of competing with the game's render thread.
+     if (name.rfind("dxvk-shader", 0) == 0 || name == "dxvk-worker")
+-      ::pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
++      ::pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);  // The Forest: things stay unseen until their pipeline is there
+     else if (name == "dxvk-cs" || name == "dxvk-submit" || name == "dxvk-queue" || name == "dxvk-frame")
+       ::pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+ #else
+-- 
+2.54.0 (Apple Git-157)
+
+
+From a86ea00aba9849c1953c271ef6e40f293bab1cdd Mon Sep 17 00:00:00 2001
+From: dedsec-reth0 <249814269+dedsec-reth0@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 02:01:42 +0100
+Subject: [PATCH 2/9] Compile threads at a higher priority, plain stretch from
+ 800 lines, count of things not seen yet
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/dxvk/dxvk_graphics.cpp                   | 6 +++++-
+ src/dxvk/shaders/dxvk_present_frag_blit.frag | 2 +-
+ src/util/util_env.cpp                        | 2 +-
+ 3 files changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/src/dxvk/dxvk_graphics.cpp b/src/dxvk/dxvk_graphics.cpp
+index 07a7825..9e4b898 100644
+--- a/src/dxvk/dxvk_graphics.cpp
++++ b/src/dxvk/dxvk_graphics.cpp
+@@ -998,12 +998,14 @@ namespace dxvk {
+   }
+ 
+ 
++  static std::atomic<int> s_unseen = { 0 };  // pipelines whose draws are left out until a worker is done with them
++
+   static void logSlowCompile(const char* how, dxvk::high_resolution_clock::time_point t0) {
+     static std::atomic<int> left = { 300 };
+     auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(dxvk::high_resolution_clock::now() - t0).count();
+ 
+     if (ms >= 15 && left.fetch_sub(1) > 0)
+-      Logger::info(str::format("pipeline: ", ms, " ms, ", how));
++      Logger::info(str::format("pipeline: ", ms, " ms, ", how, ", ", s_unseen.load(), " to go"));
+   }
+ 
+ 
+@@ -1046,6 +1048,7 @@ namespace dxvk {
+         if ((async || solid) && !canCreateBasePipeline) {
+           instance = &(*m_pipelines.emplace(state, VK_NULL_HANDLE, VK_NULL_HANDLE));
+           m_stats->numGraphicsPipelines += 1;
++          s_unseen += 1;
+           lock.unlock();
+           m_workers->compileGraphicsPipeline(this, state, DxvkPipelinePriority::High);
+           this->writePipelineStateToCache(state);
+@@ -1115,6 +1118,7 @@ namespace dxvk {
+     auto t0 = dxvk::high_resolution_clock::now();
+     VkPipeline pipeline = this->getOptimizedPipeline(state);
+     instance->fastHandle.store(pipeline, std::memory_order_release);
++    s_unseen -= 1;
+     logSlowCompile("in the background", t0);
+ 
+     // Log pipeline state on error
+diff --git a/src/dxvk/shaders/dxvk_present_frag_blit.frag b/src/dxvk/shaders/dxvk_present_frag_blit.frag
+index 11ea4c6..10311bb 100644
+--- a/src/dxvk/shaders/dxvk_present_frag_blit.frag
++++ b/src/dxvk/shaders/dxvk_present_frag_blit.frag
+@@ -49,7 +49,7 @@ void main() {
+ 
+   // A frame of 1000 lines or more is scaled by a small factor (1080 -> a phone's 1320): one bilinear tap is as
+   // sharp there, and the 14-tap filter below cost about 4 ms of GPU time a frame at 1920x1080 on an iPhone.
+-  if (src_extent.y >= 1000) {
++  if (src_extent.y >= 800) {  // The Forest: MetalFX's 810 lines are sharpened already
+     o_color = input_to_sc_rgb(tap(clamp(coord, lo, hi)));
+     o_color = sc_rgb_to_output(o_color);
+     return;
+diff --git a/src/util/util_env.cpp b/src/util/util_env.cpp
+index e7e333f..4af8a2e 100644
+--- a/src/util/util_env.cpp
++++ b/src/util/util_env.cpp
+@@ -147,7 +147,7 @@ namespace dxvk::env {
+     // presentation) run as user-interactive, background pipeline/shader compiles lower so they keep more to the
+     // efficiency cores instead of competing with the game's render thread.
+     if (name.rfind("dxvk-shader", 0) == 0 || name == "dxvk-worker")
+-      ::pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);  // The Forest: things stay unseen until their pipeline is there
++      ::pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);  // The Forest: things stay unseen until their pipeline is there
+     else if (name == "dxvk-cs" || name == "dxvk-submit" || name == "dxvk-queue" || name == "dxvk-frame")
+       ::pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+ #else
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 3fa4adabfbde12f2000176fb255d50d9a85d4be5 Mon Sep 17 00:00:00 2001
+From: dedsec-reth0 <249814269+dedsec-reth0@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 04:29:45 +0100
+Subject: [PATCH 3/9] Apple: no sample mask in every shader, no clip distances
+ nobody asked for, 6 taps to the screen instead of 14
+
+---
+ src/d3d9/d3d9_device.cpp                     |  8 +++-
+ src/dxvk/dxvk_graphics.cpp                   |  8 ++++
+ src/dxvk/shaders/dxvk_present_frag_blit.frag | 46 ++++++++------------
+ 3 files changed, 33 insertions(+), 29 deletions(-)
+
+diff --git a/src/d3d9/d3d9_device.cpp b/src/d3d9/d3d9_device.cpp
+index 999bafa..1c96c29 100644
+--- a/src/d3d9/d3d9_device.cpp
++++ b/src/d3d9/d3d9_device.cpp
+@@ -72,7 +72,10 @@ namespace dxvk {
+     if (canSWVP)
+       Logger::info("D3D9DeviceEx: Using extended constant set for software vertex processing.");
+ 
+-    g_dxsoNoClipDistance = !m_dxvkDevice->features().core.features.shaderClipDistance;
++    // Apple: The Forest never enables a clip plane, but every vertex of the shadow maps and the scene handed six
++    // distances to the tiler (and, through MoltenVK, six more values to the fragment shader).
++    g_dxsoNoClipDistance = !m_dxvkDevice->features().core.features.shaderClipDistance
++      || !(std::atoi(env::getEnvVar("DXVK_APPLE_OFF").c_str()) & 2);
+ 
+     if (m_dxvkDevice->isDebugEnabled())
+       m_annotation = new D3D9UserDefinedAnnotation(this);
+@@ -2443,6 +2446,9 @@ namespace dxvk {
+           break;
+ 
+         case D3DRS_CLIPPLANEENABLE: {
++          static bool s_told = false;
++          if (Value && g_dxsoNoClipDistance && !std::exchange(s_told, true))
++            Logger::warn("D3D9: the game asks for clip planes, which this build leaves out");
+           const bool clipPlaneEnabled = IsClipPlaneEnabled();
+ 
+           if (clipPlaneEnabled != oldClipPlaneEnabled)
+diff --git a/src/dxvk/dxvk_graphics.cpp b/src/dxvk/dxvk_graphics.cpp
+index 9e4b898..522ca1d 100644
+--- a/src/dxvk/dxvk_graphics.cpp
++++ b/src/dxvk/dxvk_graphics.cpp
+@@ -306,6 +306,14 @@ namespace dxvk {
+     cbUseDynamicAlphaToCoverage = !fs || !fs->flags().test(DxvkShaderFlag::ExportsSampleMask);
+ 
+     msSampleMask                  = state.ms.sampleMask() & ((1u << msInfo.rasterizationSamples) - 1);
++
++    // Apple: with any bit missing here, unused ones included, MoltenVK makes the fragment shader write the mask
++    // itself ([[sample_mask]]). The GPU then cannot know what a triangle covers before its shader ran and gives up
++    // hidden surface removal: every overdrawn pixel of the frame was shaded.
++    static const int s_off = std::atoi(env::getEnvVar("DXVK_APPLE_OFF").c_str());
++    if (msSampleMask == (1u << msInfo.rasterizationSamples) - 1 && !(s_off & 1))
++      msSampleMask = ~0u;
++
+     msInfo.pSampleMask            = &msSampleMask;
+     msInfo.alphaToCoverageEnable  = state.ms.enableAlphaToCoverage() && cbUseDynamicAlphaToCoverage;
+ 
+diff --git a/src/dxvk/shaders/dxvk_present_frag_blit.frag b/src/dxvk/shaders/dxvk_present_frag_blit.frag
+index 10311bb..ae33171 100644
+--- a/src/dxvk/shaders/dxvk_present_frag_blit.frag
++++ b/src/dxvk/shaders/dxvk_present_frag_blit.frag
+@@ -8,15 +8,16 @@ layout(location = 0) in  vec2 i_coord;
+ layout(location = 0) out vec4 o_color;
+ 
+ // Mafia II port: the game renders below the screen's resolution, and this pass scales its frame up to the screen.
+-// Bilinear made it soft; this is a Catmull-Rom (bicubic) filter in 9 bilinear taps, followed by a light
+-// contrast-limited sharpening (the result stays within the neighbourhood's range, so edges do not ring).
++// Bilinear made it soft; this is a Catmull-Rom (bicubic) filter in 5 bilinear taps with a light contrast-limited
++// sharpening from the same taps and one more (the result stays within the neighbourhood's range, so edges do not ring).
++// It was 14 taps; the difference is below 1 of 255 on average, and in "smooth motion" this pass runs twice a frame.
+ // The sampler takes pixel coordinates.
+ 
+ vec4 tap(vec2 p) {
+   return textureLod(s_image, p, 0.0f);
+ }
+ 
+-vec4 catmull_rom(vec2 p) {
++vec4 sharp(vec2 p, vec2 nearest) {
+   vec2 t  = p - 0.5f;
+   vec2 c  = floor(t) + 0.5f;
+   vec2 f  = t - floor(t);
+@@ -28,17 +29,18 @@ vec4 catmull_rom(vec2 p) {
+   vec2 p0  = c - 1.0f;
+   vec2 p3  = c + 2.0f;
+   vec2 p12 = c + w2 / w12;
+-  vec4 r = vec4(0.0f);
+-  r += tap(vec2(p0.x,  p0.y))  * w0.x  * w0.y;
+-  r += tap(vec2(p12.x, p0.y))  * w12.x * w0.y;
+-  r += tap(vec2(p3.x,  p0.y))  * w3.x  * w0.y;
+-  r += tap(vec2(p0.x,  p12.y)) * w0.x  * w12.y;
+-  r += tap(vec2(p12.x, p12.y)) * w12.x * w12.y;
+-  r += tap(vec2(p3.x,  p12.y)) * w3.x  * w12.y;
+-  r += tap(vec2(p0.x,  p3.y))  * w0.x  * w3.y;
+-  r += tap(vec2(p12.x, p3.y))  * w12.x * w3.y;
+-  r += tap(vec2(p3.x,  p3.y))  * w3.x  * w3.y;
+-  return r;
++  vec4 n = tap(vec2(p12.x, p0.y));
++  vec4 w = tap(vec2(p0.x,  p12.y));
++  vec4 m = tap(p12);
++  vec4 e = tap(vec2(p3.x,  p12.y));
++  vec4 s = tap(vec2(p12.x, p3.y));
++  vec4 o = tap(nearest);
++  // The four corners of the full filter weigh 1.6 % at most: left out, the rest made up to one.
++  vec4 r = (n * w12.x * w0.y + w * w0.x * w12.y + m * w12.x * w12.y + e * w3.x * w12.y + s * w12.x * w3.y)
++         / (1.0f - (w0.x + w3.x) * (w0.y + w3.y));
++  vec4 mn = min(min(min(n, s), min(e, w)), min(m, o));
++  vec4 mx = max(max(max(n, s), max(e, w)), max(m, o));
++  return clamp(r + 0.25f * (r - (n + s + e + w) * 0.25f), mn, mx);
+ }
+ 
+ void main() {
+@@ -48,26 +50,14 @@ void main() {
+   vec2 nearest = clamp(floor(coord) + 0.5f, lo, hi);
+ 
+   // A frame of 1000 lines or more is scaled by a small factor (1080 -> a phone's 1320): one bilinear tap is as
+-  // sharp there, and the 14-tap filter below cost about 4 ms of GPU time a frame at 1920x1080 on an iPhone.
++  // sharp there, and the filter below (14 taps then, 6 now) cost about 4 ms of GPU time a frame at 1920x1080 on an iPhone.
+   if (src_extent.y >= 800) {  // The Forest: MetalFX's 810 lines are sharpened already
+     o_color = input_to_sc_rgb(tap(clamp(coord, lo, hi)));
+     o_color = sc_rgb_to_output(o_color);
+     return;
+   }
+ 
+-  vec4 color = catmull_rom(clamp(coord, lo, hi));
+-
+-  // Neighbourhood of the nearest source pixel: limits for the filter's overshoot and the base for sharpening.
+-  vec4 n = tap(clamp(nearest + vec2( 0.0f, -1.0f), lo, hi));
+-  vec4 s = tap(clamp(nearest + vec2( 0.0f,  1.0f), lo, hi));
+-  vec4 e = tap(clamp(nearest + vec2( 1.0f,  0.0f), lo, hi));
+-  vec4 w = tap(clamp(nearest + vec2(-1.0f,  0.0f), lo, hi));
+-  vec4 m = tap(nearest);
+-  vec4 mn = min(min(min(n, s), min(e, w)), m);
+-  vec4 mx = max(max(max(n, s), max(e, w)), m);
+-  vec4 blur = (n + s + e + w) * 0.25f;
+-  const float sharpness = 0.35f;
+-  color = clamp(color + sharpness * (color - blur), mn, mx);
++  vec4 color = sharp(clamp(coord, lo, hi), nearest);
+ 
+   o_color = input_to_sc_rgb(color);
+   o_color = sc_rgb_to_output(o_color);
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 6d6908b54033a187a36415b3383e95a432011c96 Mon Sep 17 00:00:00 2001
+From: dedsec-reth0 <249814269+dedsec-reth0@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 11:15:49 +0100
+Subject: [PATCH 4/9] Pictures in between: shown straight from their texture,
+ frame latency counts frames, not pictures
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/d3d9/d3d9_swapchain.cpp | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/src/d3d9/d3d9_swapchain.cpp b/src/d3d9/d3d9_swapchain.cpp
+index 7101c4b..8164959 100644
+--- a/src/d3d9/d3d9_swapchain.cpp
++++ b/src/d3d9/d3d9_swapchain.cpp
+@@ -1,6 +1,7 @@
+ #include "d3d9_swapchain.h"
+ #include "d3d9_surface.h"
+ #include "d3d9_monitor.h"
++#include "d3d9_texture.h"
+ 
+ #include "d3d9_hud.h"
+ #include "d3d9_window.h"
+@@ -845,6 +846,11 @@ namespace dxvk {
+   extern std::atomic<uint64_t> g_acqFenceUs, g_acqCallUs, g_acqSlow, g_preAcqUs, g_preFenceUs;  // dxvk_presenter.cpp
+ #endif
+ 
++  // The Forest port, pictures in between: a texture to show instead of the back buffer, which stays as it is, and how
++  // many pictures one frame of the game shows (the frame latency counts pictures).
++  IDirect3DTexture9* g_presentInstead = nullptr;
++  uint32_t g_picturesPerFrame = 1;
++
+   void D3D9SwapChainEx::PresentImage(UINT SyncInterval) {
+ #ifdef __ANDROID__
+     static const bool statsOn = env::getEnvVar("DXVK_PRESENT_STATS") == "1";  // read after the host set it
+@@ -857,6 +863,12 @@ namespace dxvk {
+     // Retrieve the image and image view to present
+     Rc<DxvkImage> swapImage = m_backBuffers[0]->GetCommonTexture()->GetImage();
+     Rc<DxvkImageView> swapImageView = m_backBuffers[0]->GetImageView(false);
++    const bool instead = g_presentInstead != nullptr;
++    if (instead) {
++      D3D9CommonTexture* texture = GetCommonTexture(g_presentInstead);
++      swapImage = texture->GetImage();
++      swapImageView = texture->GetSampleView(false);
++    }
+ 
+     for (uint32_t i = 0; i < SyncInterval || i < 1; i++) {
+ #ifdef __ANDROID__
+@@ -1027,7 +1039,7 @@ namespace dxvk {
+ 
+     // Rotate swap chain buffers so that the back
+     // buffer at index 0 becomes the front buffer.
+-    for (uint32_t i = 1; i < m_backBuffers.size(); i++)
++    for (uint32_t i = 1; i < m_backBuffers.size() && !instead; i++)
+       m_backBuffers[i]->Swap(m_backBuffers[i - 1].ptr());
+ 
+     m_parent->m_flags.set(D3D9DeviceFlag::DirtyFramebuffer);
+@@ -1300,7 +1312,7 @@ namespace dxvk {
+       maxFrameLatency = std::min(maxFrameLatency, m_frameLatencyCap);
+ 
+     maxFrameLatency = std::min(maxFrameLatency, m_presentParams.BackBufferCount + 1);
+-    return maxFrameLatency;
++    return maxFrameLatency * g_picturesPerFrame;
+   }
+ 
+ 
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 952792666a4d827956efb899c4132c7552c92f17 Mon Sep 17 00:00:00 2001
+From: dedsec-reth0 <249814269+dedsec-reth0@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 13:28:03 +0100
+Subject: [PATCH 5/9] Apple: position stays invariant without clip distances:
+ depth of two passes differed, painted parts went black
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/dxso/dxso_compiler.cpp | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/src/dxso/dxso_compiler.cpp b/src/dxso/dxso_compiler.cpp
+index 205a7f4..5837259 100644
+--- a/src/dxso/dxso_compiler.cpp
++++ b/src/dxso/dxso_compiler.cpp
+@@ -3593,9 +3593,6 @@ void DxsoCompiler::emitControlFlowGenericLoop(
+ 
+     m_module.decorateBuiltIn(clipDistArray, spv::BuiltInClipDistance);
+ 
+-    if (m_moduleInfo.options.invariantPosition)
+-      m_module.decorate(m_vs.oPos.id, spv::DecorationInvariant);
+-    
+     const uint32_t positionPtr = m_vs.oPos.id;
+ 
+     // We generated a bad shader, let's not make it even worse.
+@@ -3728,6 +3725,10 @@ void DxsoCompiler::emitControlFlowGenericLoop(
+       m_vs.functionId, 0, nullptr);
+     this->emitLinkerOutputSetup();
+ 
++    // Not inside emitVsClipping: without clip distances the depth of two passes would differ.
++    if (m_moduleInfo.options.invariantPosition && m_vs.oPos.id)
++      m_module.decorate(m_vs.oPos.id, spv::DecorationInvariant);
++
+     if (!g_dxsoNoClipDistance)
+       this->emitVsClipping();
+ 
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 74f40d4c3931b8ea5614a13800f2af28f094ea5b Mon Sep 17 00:00:00 2001
+From: dedsec-reth0 <249814269+dedsec-reth0@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 21:18:44 +0100
+Subject: [PATCH 6/9] The port's own work on the queue in its place, without
+ waiting for the submissions before it
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/d3d9/d3d9_device.h    |  4 ++++
+ src/d3d9/d3d9_interop.cpp | 18 ++++++++++++++++++
+ src/dxvk/dxvk_device.h    |  4 ++++
+ src/dxvk/dxvk_queue.cpp   | 13 +++++++++++++
+ src/dxvk/dxvk_queue.h     |  4 ++++
+ 5 files changed, 43 insertions(+)
+
+diff --git a/src/d3d9/d3d9_device.h b/src/d3d9/d3d9_device.h
+index 3fbfe44..05c4166 100644
+--- a/src/d3d9/d3d9_device.h
++++ b/src/d3d9/d3d9_device.h
+@@ -29,6 +29,7 @@
+ #include "d3d9_interop.h"
+ #include "d3d9_on_12.h"
+ 
++#include <functional>
+ #include <cstdint>
+ #include <unordered_set>
+ #include "d3d9_bridge.h"
+@@ -109,6 +110,8 @@ namespace dxvk {
+     void*           mapPtr = nullptr;
+   };
+ 
++  void HostSubmit(IDirect3DDevice9* pDevice, IDirect3DTexture9* const* ppTextures, uint32_t count, std::function<void()>&& work);
++
+   class D3D9DeviceEx final : public ComObjectClamp<IDirect3DDevice9Ex> {
+     constexpr static uint32_t DefaultFrameLatency = 3;
+     constexpr static uint32_t MaxFrameLatency     = 20;
+@@ -127,6 +130,7 @@ namespace dxvk {
+     friend class D3D9UserDefinedAnnotation;
+     friend class DxvkD3D8Bridge;
+     friend D3D9VkInteropDevice;
++    friend void HostSubmit(IDirect3DDevice9*, IDirect3DTexture9* const*, uint32_t, std::function<void()>&&);
+   public:
+ 
+     D3D9DeviceEx(
+diff --git a/src/d3d9/d3d9_interop.cpp b/src/d3d9/d3d9_interop.cpp
+index 079f291..8697834 100644
+--- a/src/d3d9/d3d9_interop.cpp
++++ b/src/d3d9/d3d9_interop.cpp
+@@ -1,3 +1,4 @@
++#include <functional>
+ #include "d3d9_interop.h"
+ #include "d3d9_interface.h"
+ #include "d3d9_common_texture.h"
+@@ -229,6 +230,23 @@ namespace dxvk {
+     m_device->SynchronizeCsThread(DxvkCsThread::SynchronizeAll);
+   }
+ 
++  void HostSubmit(IDirect3DDevice9* pDevice, IDirect3DTexture9* const* ppTextures, uint32_t count, std::function<void()>&& work) {
++    auto device = static_cast<D3D9DeviceEx*>(pDevice);
++    D3D9DeviceLock lock = device->LockDevice();
++    std::vector<Rc<DxvkImage>> images;
++    for (uint32_t i = 0; i < count; i++)
++      images.push_back(static_cast<D3D9Texture2D*>(ppTextures[i])->GetCommonTexture()->GetImage());
++    device->Flush();
++    device->EmitCs([
++      cDevice = device->GetDXVKDevice(),
++      cImages = std::move(images),
++      cWork   = std::move(work)
++    ] (DxvkContext* ctx) {
++      cDevice->submitHost([cImages, cWork] { cWork(); });
++    });
++    device->FlushCsChunk();
++  }
++
+   void STDMETHODCALLTYPE D3D9VkInteropDevice::LockSubmissionQueue() {
+     m_device->GetDXVKDevice()->lockSubmission();
+   }
+diff --git a/src/dxvk/dxvk_device.h b/src/dxvk/dxvk_device.h
+index 219655f..1a0324f 100644
+--- a/src/dxvk/dxvk_device.h
++++ b/src/dxvk/dxvk_device.h
+@@ -514,6 +514,10 @@ namespace dxvk {
+      * from one thread at a time, external libraries need
+      * to lock the queue before submitting command buffers.
+      */
++    void submitHost(std::function<void()>&& host) {
++      m_submissionQueue.submitHost(std::move(host));
++    }
++
+     void lockSubmission() {
+       m_submissionQueue.synchronize();
+       m_submissionQueue.lockDeviceQueue();
+diff --git a/src/dxvk/dxvk_queue.cpp b/src/dxvk/dxvk_queue.cpp
+index 533bd30..22ac3b5 100644
+--- a/src/dxvk/dxvk_queue.cpp
++++ b/src/dxvk/dxvk_queue.cpp
+@@ -70,6 +70,17 @@ namespace dxvk {
+   }
+ 
+ 
++  void DxvkSubmissionQueue::submitHost(std::function<void()>&& host) {
++    std::unique_lock<dxvk::mutex> lock(m_mutex);
++
++    DxvkSubmitEntry entry = { };
++    entry.host = std::move(host);
++
++    m_submitQueue.push(std::move(entry));
++    m_appendCond.notify_all();
++  }
++
++
+   void DxvkSubmissionQueue::synchronizeSubmission(
+           DxvkSubmitStatus*   status) {
+     std::unique_lock<dxvk::mutex> lock(m_mutex);
+@@ -146,6 +157,8 @@ namespace dxvk {
+           entry.timelines = m_timelines;
+         } else if (entry.present.presenter != nullptr) {
+           entry.result = entry.present.presenter->presentImage(entry.present.presentMode, entry.present.frameId);
++        } else if (entry.host) {
++          entry.host();
+         }
+ 
+         if (m_callback)
+diff --git a/src/dxvk/dxvk_queue.h b/src/dxvk/dxvk_queue.h
+index b7b9114..703f777 100644
+--- a/src/dxvk/dxvk_queue.h
++++ b/src/dxvk/dxvk_queue.h
+@@ -57,6 +57,7 @@ namespace dxvk {
+     DxvkSubmitInfo      submit;
+     DxvkPresentInfo     present;
+     DxvkTimelineSemaphoreValues timelines;
++    std::function<void()> host;  // the port's own work on the queue, in order (HostSubmit)
+   };
+ 
+ 
+@@ -122,6 +123,9 @@ namespace dxvk {
+             DxvkPresentInfo     presentInfo,
+             DxvkSubmitStatus*   status);
+     
++    /// The port's own command buffers, after everything submitted so far: runs on the submission thread with the queue locked.
++    void submitHost(std::function<void()>&& host);
++
+     /**
+      * \brief Synchronizes with one queue submission
+      * 
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 8f42739af7192d35e808b7393531cbdfd2f25222 Mon Sep 17 00:00:00 2001
+From: dedsec-reth0 <249814269+dedsec-reth0@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 22:56:07 +0100
+Subject: [PATCH 7/9] Finer mip levels for the surfaces of the world, written
+ into their shaders: Metal's samplers have no bias
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/d3d9/d3d9_options.cpp  | 1 +
+ src/d3d9/d3d9_options.h    | 3 +++
+ src/dxso/dxso_analysis.cpp | 3 +++
+ src/dxso/dxso_analysis.h   | 1 +
+ src/dxso/dxso_compiler.cpp | 8 ++++++++
+ src/dxso/dxso_options.cpp  | 1 +
+ src/dxso/dxso_options.h    | 3 +++
+ 7 files changed, 20 insertions(+)
+
+diff --git a/src/d3d9/d3d9_options.cpp b/src/d3d9/d3d9_options.cpp
+index 265e689..2525d8c 100644
+--- a/src/d3d9/d3d9_options.cpp
++++ b/src/d3d9/d3d9_options.cpp
+@@ -78,6 +78,7 @@ namespace dxvk {
+     this->freeManagedCopies             = config.getOption<bool>        ("d3d9.freeManagedCopies",             false);
+ #endif
+     this->deviceLossOnFocusLoss         = config.getOption<bool>        ("d3d9.deviceLossOnFocusLoss",         false);
++    this->textureBias                   = dxvk::fclamp(config.getOption<float>("d3d9.textureBias", 0.0f), -4.0f, 4.0f);
+     this->samplerLodBias                = config.getOption<float>       ("d3d9.samplerLodBias",                0.0f);
+     this->clampNegativeLodBias          = config.getOption<bool>        ("d3d9.clampNegativeLodBias",          false);
+     this->countLosableResources         = config.getOption<bool>        ("d3d9.countLosableResources",         true);
+diff --git a/src/d3d9/d3d9_options.h b/src/d3d9/d3d9_options.h
+index 8789304..0878959 100644
+--- a/src/d3d9/d3d9_options.h
++++ b/src/d3d9/d3d9_options.h
+@@ -136,6 +136,9 @@ namespace dxvk {
+     /// Enforces the given LOD bias for all samplers.
+     float samplerLodBias;
+ 
++    /// The same, written into the shaders that draw the world
++    float textureBias;
++
+     /// Clamps negative LOD bias
+     bool clampNegativeLodBias;
+ 
+diff --git a/src/dxso/dxso_analysis.cpp b/src/dxso/dxso_analysis.cpp
+index 553f84c..c51120f 100644
+--- a/src/dxso/dxso_analysis.cpp
++++ b/src/dxso/dxso_analysis.cpp
+@@ -21,6 +21,9 @@ namespace dxvk {
+     if (opcode == DxsoOpcode::TexKill)
+       m_analysis->usesKill = true;
+ 
++    if (ctx.dst.id.type == DxsoRegisterType::ColorOut && ctx.dst.id.num == 3)
++      m_analysis->writesTarget3 = true;
++
+     if (opcode == DxsoOpcode::DsX
+      || opcode == DxsoOpcode::DsY
+ 
+diff --git a/src/dxso/dxso_analysis.h b/src/dxso/dxso_analysis.h
+index c1321e0..6df7179 100644
+--- a/src/dxso/dxso_analysis.h
++++ b/src/dxso/dxso_analysis.h
+@@ -10,6 +10,7 @@ namespace dxvk {
+ 
+     bool usesDerivatives = false;
+     bool usesKill        = false;
++    bool writesTarget3   = false;  // a surface of the world, drawn into four targets at once
+ 
+     std::vector<DxsoInstructionContext> coissues;
+   };
+diff --git a/src/dxso/dxso_compiler.cpp b/src/dxso/dxso_compiler.cpp
+index 5837259..6864d46 100644
+--- a/src/dxso/dxso_compiler.cpp
++++ b/src/dxso/dxso_compiler.cpp
+@@ -2908,6 +2908,14 @@ void DxsoCompiler::emitControlFlowGenericLoop(
+         }
+       }
+ 
++      if (opcode == DxsoOpcode::Tex && m_moduleInfo.options.textureBias != 0.0f && m_analysis->writesTarget3
++       && m_programInfo.type() == DxsoProgramTypes::PixelShader && !(imageOperands.flags & spv::ImageOperandsLodMask)) {
++        const uint32_t shift = m_module.constf32(m_moduleInfo.options.textureBias);
++        imageOperands.sLodBias = (imageOperands.flags & spv::ImageOperandsBiasMask)
++          ? m_module.opFAdd(m_module.defFloatType(32), imageOperands.sLodBias, shift) : shift;
++        imageOperands.flags |= spv::ImageOperandsBiasMask;
++      }
++
+       // We already handled this for TexBem(L)
+       if (m_programInfo.majorVersion() < 2 && samplerType != SamplerTypeTextureCube && opcode != DxsoOpcode::TexBem && opcode != DxsoOpcode::TexBemL) {
+         texcoordVar.id = DoProjection(texcoordVar, true);
+diff --git a/src/dxso/dxso_options.cpp b/src/dxso/dxso_options.cpp
+index 30ea3b3..11bfe75 100644
+--- a/src/dxso/dxso_options.cpp
++++ b/src/dxso/dxso_options.cpp
+@@ -32,6 +32,7 @@ namespace dxvk {
+     robustness2Supported = devFeatures.extRobustness2.robustBufferAccess2;
+ 
+     drefScaling         = options.drefScaling;
++    textureBias         = options.textureBias;
+   }
+ 
+ }
+\ No newline at end of file
+diff --git a/src/dxso/dxso_options.h b/src/dxso/dxso_options.h
+index 3145e2c..047ceea 100644
+--- a/src/dxso/dxso_options.h
++++ b/src/dxso/dxso_options.h
+@@ -50,6 +50,9 @@ namespace dxvk {
+     /// that expect a different depth test range, which was typically a D3D8 quirk on
+     /// early NVIDIA hardware.
+     int32_t drefScaling = 0;
++
++    /// Shift of the mip level for the surfaces of the world (Metal's samplers have none, MoltenVK drops it without a word)
++    float textureBias = 0.0f;
+   };
+ 
+ }
+\ No newline at end of file
+-- 
+2.54.0 (Apple Git-157)
+
+
+From b7f3592c5cef01e90916bc2b999d6f91fa09dd03 Mon Sep 17 00:00:00 2001
+From: dedsec-reth0 <249814269+dedsec-reth0@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 13:54:08 +0100
+Subject: [PATCH 8/9] A deferred clear waits for its own pass when another
+ image is copied
+
+---
+ src/dxvk/dxvk_context.cpp | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/src/dxvk/dxvk_context.cpp b/src/dxvk/dxvk_context.cpp
+index 356a792..dd0eda7 100644
+--- a/src/dxvk/dxvk_context.cpp
++++ b/src/dxvk/dxvk_context.cpp
+@@ -5718,8 +5718,15 @@ namespace dxvk {
+       return;
+ 
+     // Flush clears if there are any since they may affect the image
+-    if (!m_deferredClears.empty() && flushClears)
+-      this->spillRenderPass(false);
++    // A clear of some other image can wait for the pass that draws into it: a tile GPU then neither stores nor loads it.
++    if (flushClears) {
++      for (const auto& clear : m_deferredClears) {
++        if (clear.imageView->image() == image) {
++          this->spillRenderPass(false);
++          break;
++        }
++      }
++    }
+ 
+     // All images are in their default layout for suspended passes
+     if (!m_flags.test(DxvkContextFlag::GpRenderPassSuspended))
+-- 
+2.54.0 (Apple Git-157)
+
+
+From 0bb17f0b532236b082ce5630c106d9c9b704c2a9 Mon Sep 17 00:00:00 2001
+From: dedsec-reth0 <249814269+dedsec-reth0@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 23:57:39 +0100
+Subject: [PATCH 9/9] The last stretch to the screen is sharper: 720 lines on a
+ phone's 1320 looked soft
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/dxvk/shaders/dxvk_present_frag_blit.frag | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/dxvk/shaders/dxvk_present_frag_blit.frag b/src/dxvk/shaders/dxvk_present_frag_blit.frag
+index ae33171..1c4761d 100644
+--- a/src/dxvk/shaders/dxvk_present_frag_blit.frag
++++ b/src/dxvk/shaders/dxvk_present_frag_blit.frag
+@@ -40,7 +40,7 @@ vec4 sharp(vec2 p, vec2 nearest) {
+          / (1.0f - (w0.x + w3.x) * (w0.y + w3.y));
+   vec4 mn = min(min(min(n, s), min(e, w)), min(m, o));
+   vec4 mx = max(max(max(n, s), max(e, w)), max(m, o));
+-  return clamp(r + 0.25f * (r - (n + s + e + w) * 0.25f), mn, mx);
++  return clamp(r + 0.7f * (r - (n + s + e + w) * 0.25f), mn, mx);
+ }
+ 
+ void main() {
+-- 
+2.54.0 (Apple Git-157)
+

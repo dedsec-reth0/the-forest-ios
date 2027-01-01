@@ -1,0 +1,22 @@
+# Game files and anything generated from them never go into git.
+/build/
+/game/
+*.exe
+*.dll
+*.so
+*.assets
+*.resource
+*.ipa
+*.csv
+.DS_Store
+__pycache__/
+re/
+*.profdata
+*.dylib
+.claude/
+xcuserdata/
+run*.bin
+forest*.log
+*.mobileprovision
+*.p12
+.env

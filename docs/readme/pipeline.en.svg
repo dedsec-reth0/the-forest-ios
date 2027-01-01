@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 490" width="1280" height="490" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', 'Helvetica Neue', Arial, sans-serif"><title>How the port works</title>
+<rect width="1280" height="490" rx="28" fill="#0b1413"/>
+<text x="48" y="100" font-size="21" font-weight="600" fill="#a8bdb3">Game</text>
+<rect x="220" y="40" width="308" height="108" rx="20" fill="#fff" fill-opacity=".08"/>
+<text x="374" y="89" font-size="22" font-weight="600" text-anchor="middle" fill="#edf2eb">TheForest32.exe</text>
+<text x="374" y="117" font-size="16" text-anchor="middle" fill="#a8bdb3">Unity, Mono, FMOD</text>
+<path d="M537 94h24m-8 -8l8 8l-8 8" fill="none" stroke="#ff9e4a" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="572" y="40" width="308" height="108" rx="20" fill="#fff" fill-opacity=".08"/>
+<text x="726" y="89" font-size="22" font-weight="600" text-anchor="middle" fill="#edf2eb">C source</text>
+<text x="726" y="117" font-size="16" text-anchor="middle" fill="#a8bdb3">recompiled on your Mac</text>
+<path d="M889 94h24m-8 -8l8 8l-8 8" fill="none" stroke="#ff9e4a" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="924" y="40" width="308" height="108" rx="20" fill="#ff9e4a"/>
+<text x="1078" y="89" font-size="22" font-weight="600" text-anchor="middle" fill="#0b1413">arm64</text>
+<text x="1078" y="117" font-size="16" text-anchor="middle" fill="#0b1413">ordinary app code</text>
+<text x="48" y="250" font-size="21" font-weight="600" fill="#a8bdb3">Scripts</text>
+<rect x="220" y="190" width="308" height="108" rx="20" fill="#fff" fill-opacity=".08"/>
+<text x="374" y="239" font-size="22" font-weight="600" text-anchor="middle" fill="#edf2eb">C# of the game</text>
+<text x="374" y="267" font-size="16" text-anchor="middle" fill="#a8bdb3">compiled by its own Mono</text>
+<path d="M537 244h24m-8 -8l8 8l-8 8" fill="none" stroke="#ff9e4a" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="572" y="190" width="308" height="108" rx="20" fill="#fff" fill-opacity=".08"/>
+<text x="726" y="239" font-size="22" font-weight="600" text-anchor="middle" fill="#edf2eb">C, or interpreter</text>
+<text x="726" y="267" font-size="16" text-anchor="middle" fill="#a8bdb3">no JIT memory needed</text>
+<path d="M889 244h24m-8 -8l8 8l-8 8" fill="none" stroke="#ff9e4a" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="924" y="190" width="308" height="108" rx="20" fill="#ff9e4a"/>
+<text x="1078" y="239" font-size="22" font-weight="600" text-anchor="middle" fill="#0b1413">arm64</text>
+<text x="1078" y="267" font-size="16" text-anchor="middle" fill="#0b1413">ordinary app code</text>
+<text x="48" y="400" font-size="21" font-weight="600" fill="#a8bdb3">Picture</text>
+<rect x="220" y="340" width="220" height="108" rx="20" fill="#fff" fill-opacity=".08"/>
+<text x="330" y="389" font-size="22" font-weight="600" text-anchor="middle" fill="#edf2eb">Direct3D 9</text>
+<text x="330" y="417" font-size="16" text-anchor="middle" fill="#a8bdb3">calls of the game</text>
+<path d="M449 394h24m-8 -8l8 8l-8 8" fill="none" stroke="#ff9e4a" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="484" y="340" width="220" height="108" rx="20" fill="#fff" fill-opacity=".08"/>
+<text x="594" y="389" font-size="22" font-weight="600" text-anchor="middle" fill="#edf2eb">DXVK</text>
+<text x="594" y="417" font-size="16" text-anchor="middle" fill="#a8bdb3">to Vulkan</text>
+<path d="M713 394h24m-8 -8l8 8l-8 8" fill="none" stroke="#ff9e4a" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="748" y="340" width="220" height="108" rx="20" fill="#fff" fill-opacity=".08"/>
+<text x="858" y="389" font-size="22" font-weight="600" text-anchor="middle" fill="#edf2eb">MoltenVK</text>
+<text x="858" y="417" font-size="16" text-anchor="middle" fill="#a8bdb3">to Metal</text>
+<path d="M977 394h24m-8 -8l8 8l-8 8" fill="none" stroke="#ff9e4a" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="1012" y="340" width="220" height="108" rx="20" fill="#ff9e4a"/>
+<text x="1122" y="389" font-size="22" font-weight="600" text-anchor="middle" fill="#0b1413">Metal</text>
+<text x="1122" y="417" font-size="16" text-anchor="middle" fill="#0b1413">iPhone GPU</text>
+</svg>
